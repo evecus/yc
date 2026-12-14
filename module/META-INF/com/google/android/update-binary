@@ -164,6 +164,8 @@ chcon "u:object_r:system_file:s0" "$MODPATH/bin/uperf" 2>/dev/null
 [ -f "$MODPATH/bin/uperf-ebpf" ] && chcon "u:object_r:system_file:s0" "$MODPATH/bin/uperf-ebpf" 2>/dev/null
 chmod 0755 "$MODPATH/service.sh"
 chmod 0755 "$MODPATH/post-fs-data.sh"
+[ -f "$MODPATH/action.sh" ] && chmod 0755 "$MODPATH/action.sh"
+chmod 0755 "$MODPATH"/script/*.sh 2>/dev/null
 [ -f "$MODPATH/uninstall.sh" ] && chmod 0755 "$MODPATH/uninstall.sh"
 
 # ── 完成 ─────────────────────────────────────────────────────────────────────
@@ -171,3 +173,5 @@ ui_print "- Done!"
 ui_print "  Reboot to activate uperf."
 ui_print "  Mode file: $USER_CFG_DIR/cur_powermode.txt"
 ui_print "  Values: powersave / balance / performance / fast"
+ui_print "  Vendor boost handling: $USER_CFG_DIR/oem_disable.conf (mode=standard by default)"
+ui_print "  Tap Action in the manager to list what exists on this device"

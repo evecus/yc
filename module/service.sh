@@ -119,6 +119,9 @@ fi
 # ── 一次性初始化 ──────────────────────────────────────────────────────────────
 sh "$MODDIR/script/init_once.sh" >> "$LOG_FILE" 2>&1
 
+# ── 禁用厂商官调（可恢复；mode / keep / disable 见 oem_disable.conf） ─────────
+sh "$MODDIR/script/oem_disable.sh" apply >> "$LOG_FILE" 2>&1
+
 # ── 默认模式文件 ──────────────────────────────────────────────────────────────
 [ -f "$USER_DIR/cur_powermode.txt" ] || echo "balance" > "$USER_DIR/cur_powermode.txt"
 

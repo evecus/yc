@@ -134,6 +134,36 @@ The GPU controller drives `/sys/class/kgsl/kgsl-3d0/devfreq/{min,max}_freq`.
 Verify frequency tables on your device with
 `cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_available_frequencies`.
 
+## Vendor "official governor" handling
+
+`script/oem_disable.sh` switches off vendor performance agents that fight the
+governor. It runs from `service.sh` after boot completes and is fully
+reversible: it only uses `stop <service>` and `cmd package disable-user`,
+records everything it changed in `/data/adb/uperf_state/applied.list`, and
+never touches thermal services (hard deny-list).
+
+Configure it in `/sdcard/Android/yc/uperf/oem_disable.conf` (parsed as data,
+never executed); changes apply at the next boot:
+
+| Line | Effect |
+|------|--------|
+| `mode=off` | Leave vendor agents alone and restore anything disabled |
+| `mode=standard` (default) | Qualcomm legacy daemons `perfd` / `mpdecision` / `vendor.perfservice`, Xiaomi Joyose, Samsung GOS |
+| `mode=aggressive` | Also Qualcomm perf HAL, Xiaomi powerkeeper / daemon, vivo pem / abe, ColorOS athena |
+| `keep=<name>` | Never disable this package or service |
+| `disable=<name>` | Also disable this one (prefix a service regex with `~`) |
+
+Entries that do not exist on the device are skipped. The catalogue comes from
+public community practice and is **not verified on every ROM**: use the
+module's Action button (or `sh script/oem_disable.sh scan`) to list what is
+actually present, written to `oem_scan.txt` next to the config.
+
+Safety: if the system restarts within 60 s of an apply, the next boot restores
+everything and skips (trip 1); after two such trips it stays off until
+`/data/adb/uperf_state/trips` is deleted. Uninstalling the module restores
+everything once the system has booted. Disabled *apps* persist across reboots,
+so before merely disabling the module set `mode=off` and reboot once.
+
 ## CPU governor parameters
 
 The governor only ever sets `scaling_max_freq` (a ceiling); the in-kernel
