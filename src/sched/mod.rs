@@ -47,6 +47,12 @@ const IDLE_SCAN_INTERVAL: Duration = Duration::from_millis(1000);
 /// How long a pid with an empty / unmatched cmdline (kernel threads, zombies)
 /// stays in the negative cache before it is probed again.
 const NEG_CACHE_TTL: Duration = Duration::from_secs(5);
+/// How long a cached thread name is trusted when there is no eBPF rename
+/// stream to keep it fresh. Re-reading /proc/<pid>/task/<tid>/comm (an
+/// open+read+close on procfs) for every pinned thread on every scan was the
+/// dominant idle cost; thread names are set once at thread start, so a few
+/// seconds of staleness only delays picking up a rename.
+const COMM_TTL: Duration = Duration::from_secs(3);
 
 // ── Priority encoding ────────────────────────────────────────────────────────
 //
@@ -101,6 +107,9 @@ pub struct TaskScheduler {
     /// instead of re-opening /proc/{tid}/comm for every thread every scan
     /// (rename events keep the cache fresh; see note_comm/forget_thread).
     comm_cache:     HashMap<u32, String>,
+    /// tid → when comm_cache[tid] was read. Only consulted without eBPF
+    /// (with eBPF the rename/exit events keep the cache exact).
+    comm_stamp:     HashMap<u32, Instant>,
     /// True once the eBPF event path is live — enables the comm cache.
     ebpf_active:    bool,
     /// pid → time it was found unmatchable (empty cmdline = kernel thread /
@@ -140,6 +149,7 @@ impl TaskScheduler {
             scene_dirty: false,
             last_seed:   Vec::new(),
             comm_cache:  HashMap::new(),
+            comm_stamp:  HashMap::new(),
             ebpf_active: false,
             neg_cache:   HashMap::new(),
         }
@@ -161,7 +171,7 @@ impl TaskScheduler {
     /// events) instead of re-reading /proc/{tid}/comm for every thread.
     pub fn set_ebpf_mode(&mut self, on: bool) {
         self.ebpf_active = on;
-        if !on { self.comm_cache.clear(); }
+        if !on { self.comm_cache.clear(); self.comm_stamp.clear(); }
     }
 
     /// eBPF RENAME/EXEC event: refresh the cached comm for `tid`.
@@ -174,6 +184,7 @@ impl TaskScheduler {
     /// eBPF EXIT event (or scan miss): drop bookkeeping for `tid`.
     pub fn forget_thread(&mut self, tid: u32) {
         self.comm_cache.remove(&tid);
+        self.comm_stamp.remove(&tid);
     }
 
     pub fn set_scene(&mut self, scene: SchedScene) {
@@ -197,7 +208,8 @@ impl TaskScheduler {
     ///   • cmdline is read ONLY for pids missing from pid_cache — a full
     ///     /proc cmdline sweep every scan costs ~600 opens and dominated
     ///     the daemon's CPU on slow-procfs devices (measured ~19% idle).
-    ///   • in eBPF mode, thread comms come from comm_cache (kept fresh by
+    ///   • thread comms come from comm_cache (kept exact by eBPF rename
+    ///     events, or trusted for COMM_TTL without eBPF; originally kept fresh by
     ///     rename events); comm files are opened only for unseen tids.
     fn scan_core(&mut self) -> Vec<(u32, u64)> {
         let force = self.scene_dirty;
@@ -264,9 +276,8 @@ impl TaskScheduler {
         // Evict comm-cache entries for tids no longer observable. Only tids
         // of processes scanned this round are visible; stale entries are
         // simply re-read when their process is scanned again.
-        if self.ebpf_active {
-            self.comm_cache.retain(|tid, _| seen_tids.contains(tid));
-        }
+        self.comm_cache.retain(|tid, _| seen_tids.contains(tid));
+        self.comm_stamp.retain(|tid, _| seen_tids.contains(tid));
         std::mem::take(&mut self.last_seed)
     }
 
@@ -283,8 +294,10 @@ impl TaskScheduler {
         for entry in fs::read_dir(format!("/proc/{pid}/task"))?.flatten() {
             if let Ok(tid) = entry.file_name().to_string_lossy().parse::<u32>() {
                 seen.insert(tid);
-                if self.ebpf_active {
-                    if let Some(c) = self.comm_cache.get(&tid) {
+                if let Some(c) = self.comm_cache.get(&tid) {
+                    let fresh = self.ebpf_active
+                        || self.comm_stamp.get(&tid).is_some_and(|t| t.elapsed() < COMM_TTL);
+                    if fresh {
                         out.push((tid, c.clone()));
                         continue;
                     }
@@ -293,9 +306,8 @@ impl TaskScheduler {
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                if self.ebpf_active {
-                    self.comm_cache.insert(tid, comm.clone());
-                }
+                self.comm_cache.insert(tid, comm.clone());
+                self.comm_stamp.insert(tid, Instant::now());
                 out.push((tid, comm));
             }
         }
@@ -689,6 +701,29 @@ mod tests {
         // Back to Idle → dirty again (must re-apply idle masks promptly).
         sched.set_scene(SchedScene::Idle);
         assert!(sched.scan_due(Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn comm_cache_expires_without_ebpf() {
+        let mut sched = self_sched();
+        assert!(!sched.ebpf_active);
+        let pid = std::process::id();
+        let tid = unsafe { libc::gettid() } as u32;
+        let mut seen = HashSet::new();
+        let name_of = |s: &mut TaskScheduler, seen: &mut HashSet<u32>| {
+            s.list_threads_cached(pid, seen).unwrap()
+                .into_iter().find(|(t, _)| *t == tid).map(|(_, c)| c).unwrap()
+        };
+
+        // A fresh entry is served from the cache (no /proc read)…
+        sched.comm_cache.insert(tid, "CachedName".into());
+        sched.comm_stamp.insert(tid, Instant::now());
+        assert_eq!(name_of(&mut sched, &mut seen), "CachedName");
+
+        // …a stale one is re-read and replaced.
+        sched.comm_stamp.insert(tid, Instant::now() - COMM_TTL - Duration::from_secs(1));
+        assert_ne!(name_of(&mut sched, &mut seen), "CachedName");
+        assert_ne!(sched.comm_cache.get(&tid).unwrap(), "CachedName");
     }
 
     #[test]

@@ -325,6 +325,14 @@ impl UtilSampler {
         UtilSource::ProcStat
     }
 
+    /// Shortest useful sampling period (s) for the chosen source.
+    pub fn min_interval_s(&self) -> f64 {
+        match self.source {
+            UtilSource::ProcStat => PROC_STAT_MIN_S,
+            _ => SAMPLE_MIN_S,
+        }
+    }
+
     /// Per-cluster average utilisation [0,1].
     /// `front_empty` = no foreground app (screen off) → all zero.
     pub fn sample(&mut self, clusters: &[Vec<u32>], front_empty: bool) -> Vec<f64> {
@@ -446,6 +454,16 @@ const REARM_MIN_J: f64 = 0.5;
 /// Sample period bounds (s). 10 ms is the shortest the config uses.
 const SAMPLE_MIN_S: f64 = 0.01;
 const SAMPLE_MAX_S: f64 = 0.2;
+/// Reading global /proc/stat walks every CPU's counters in the kernel, so
+/// when that is the only util source it is not sampled faster than this.
+const PROC_STAT_MIN_S: f64 = 0.04;
+/// A device that has been idle for this many consecutive samples is polled
+/// no faster than `QUIET_INTERVAL_S` until load (or a hint) shows up again.
+/// Several presets ask for 10 ms sampling even in the idle hint; a wakeup
+/// 100×/s with nothing to decide costs more than any ceiling it could move.
+const QUIET_TICKS: u32 = 10;
+const QUIET_UTIL: f64 = 0.03;
+const QUIET_INTERVAL_S: f64 = 0.1;
 
 /// A util rise of more than `thd` within one sample is assumed to continue
 /// for one more sample; anything smaller (or any fall) is taken as measured.
@@ -503,6 +521,8 @@ pub struct Governor {
 
     // utilisation seen on the previous tick (for rise prediction)
     prev_util:   Vec<f64>,
+    /// consecutive samples with (almost) no load; see QUIET_TICKS
+    quiet_ticks: u32,
 
     // write state (per cluster)
     cur_limits:  Vec<u64>,
@@ -534,6 +554,7 @@ impl Governor {
             last_est_power: 0.0,
             last_apply:    None,
             prev_util:     Vec::new(),
+            quiet_ticks:   0,
             cur_limits:    vec![0; n],
             last_write:    vec![None; n],
             down_since:    vec![None; n],
@@ -559,6 +580,8 @@ impl Governor {
         self.base_sample   = init.base_sample_time.clamp(SAMPLE_MIN_S, SAMPLE_MAX_S);
         self.base_slack    = init.base_slack_time.max(0.0);
         self.limit_eff     = init.limit_efficiency;
+        // A new mode / hint: sample at the configured rate again right away.
+        self.quiet_ticks   = 0;
     }
 
     /// Set one `cpu.*` preset parameter by its config key. Returns false for
@@ -596,9 +619,15 @@ impl Governor {
         self.capacity = cap;
     }
 
-    /// How often `apply` wants to be called.
+    /// How often `apply` wants to be called: the configured period, but no
+    /// faster than the util source can usefully be read, and relaxed while
+    /// the device has been idle for a while.
     pub fn sample_interval(&self) -> Duration {
-        Duration::from_secs_f64(self.base_sample)
+        let mut s = self.base_sample.max(self.sampler.min_interval_s());
+        if self.quiet_ticks >= QUIET_TICKS {
+            s = s.max(QUIET_INTERVAL_S);
+        }
+        Duration::from_secs_f64(s)
     }
 
     /// Sample CPU util and write frequency limits.
@@ -622,6 +651,12 @@ impl Governor {
     /// perform now and updates all internal state as if they were done.
     fn decide(&mut self, now: Instant, dt: f64, raw_utils: &[f64]) -> Vec<(usize, u64)> {
         let n = self.clusters.len();
+
+        if raw_utils.iter().all(|&u| u < QUIET_UTIL) {
+            self.quiet_ticks = self.quiet_ticks.saturating_add(1);
+        } else {
+            self.quiet_ticks = 0;
+        }
 
         // 1. Rise prediction: a util jump bigger than predictThd within one
         //    sample is assumed to keep going for one more sample.
@@ -872,8 +907,16 @@ mod tests {
         }
     }
 
+    /// The util source is probed from the real filesystem; pin it so the
+    /// tests do not depend on the machine they run on.
+    fn pin_source(g: &mut Governor) {
+        g.sampler.source = UtilSource::V1Percpu(PathBuf::from("/nonexistent"));
+    }
+
     fn governor() -> Governor {
-        Governor::new(model(), &init())
+        let mut g = Governor::new(model(), &init());
+        pin_source(&mut g);
+        g
     }
 
     fn ms(base: Instant, n: u64) -> Instant { base + Duration::from_millis(n) }
@@ -952,7 +995,8 @@ mod tests {
     fn zero_capacity_means_slow_limit_only() {
         let mut i = init();
         i.fast_limit_capacity = 0.0;
-        let g = Governor::new(model(), &i);
+        let mut g = Governor::new(model(), &i);
+        pin_source(&mut g);
         assert_eq!(g.current_budget(), 3.0);
     }
 
@@ -961,6 +1005,7 @@ mod tests {
         let mut i = init();
         i.base_slack_time = 0.3;
         let mut g = Governor::new(model(), &i);
+        pin_source(&mut g);
         let t0 = Instant::now();
 
         // Heavy load → ceiling goes to the top.
@@ -983,6 +1028,7 @@ mod tests {
         let mut i = init();
         i.latency_time = 1.0;
         let mut g = Governor::new(model(), &i);
+        pin_source(&mut g);
         let t0 = Instant::now();
 
         // Start low (first write is immediate), then demand the top.
@@ -1070,6 +1116,40 @@ mod tests {
         g.bucket = 5.0; // 50 % of 10 J
         g.set_capacity(100.0);
         assert!((g.bucket - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn idle_device_backs_off_and_load_or_a_hint_restores_the_rate() {
+        let mut g = governor();
+        g.sampler.source = UtilSource::V2Aggregate(PathBuf::from("/nonexistent"));
+        let t0 = Instant::now();
+        assert_eq!(g.sample_interval(), Duration::from_millis(10));
+
+        for k in 0..QUIET_TICKS as u64 {
+            g.decide(ms(t0, k * 10), 0.01, &[0.0, 0.01]);
+        }
+        assert_eq!(g.sample_interval(), Duration::from_millis(100), "idle → relaxed");
+
+        // One busy sample is enough to go back to the configured rate…
+        g.decide(ms(t0, 2000), 0.01, &[0.4, 0.0]);
+        assert_eq!(g.sample_interval(), Duration::from_millis(10));
+
+        // …and so is a new hint/mode (reset_params), without waiting for load.
+        for k in 0..QUIET_TICKS as u64 {
+            g.decide(ms(t0, 3000 + k * 10), 0.01, &[0.0, 0.0]);
+        }
+        assert_eq!(g.sample_interval(), Duration::from_millis(100));
+        g.reset_params(&init());
+        assert_eq!(g.sample_interval(), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn proc_stat_fallback_is_not_sampled_faster_than_40ms() {
+        let mut g = governor();
+        g.sampler.source = UtilSource::ProcStat;
+        assert_eq!(g.sample_interval(), Duration::from_millis(40));
+        g.sampler.source = UtilSource::V1Percpu(PathBuf::from("/nonexistent"));
+        assert_eq!(g.sample_interval(), Duration::from_millis(10));
     }
 
     #[test]

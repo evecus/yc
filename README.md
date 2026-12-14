@@ -156,6 +156,13 @@ value back.
 | `limitEfficiency` | Shave 15 % off the ceiling |
 | `guideCap` | Accepted, not implemented (would need `scaling_min_freq` writes) |
 
+Wakeup-rate limits (the daemon's own CPU cost): sampling is never faster than
+40 ms when the only util source is global `/proc/stat`, and relaxes to 100 ms
+after 10 consecutive idle samples (any load or hint change restores the
+configured rate). The task scan runs every 200 ms in an active scene but only
+once a second in the idle scene, and without eBPF thread names are cached for
+3 s instead of being re-read from procfs on every scan.
+
 The semantics of `fastLimitCapacity`, `fastLimitRecoverScale`, `predictThd`,
 `latencyTime` and `baseSlackTime` are inferred from the names and the shipped
 presets, not taken from the original uperf source; tune against a real device.

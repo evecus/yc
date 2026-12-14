@@ -369,7 +369,7 @@ fn main() -> Result<()> {
                 perf_gov_n += 1;
                 perf_gov_ns += gov_ns;
                 if gov_ns > perf_gov_max_ns { perf_gov_max_ns = gov_ns; }
-                if last_sched_scan.elapsed() >= Duration::from_millis(200) {
+                if scheduler.scan_due(last_sched_scan.elapsed()) {
                     let t1 = Instant::now();
                     scheduler.scan_and_apply();
                     let scan_ns = t1.elapsed().as_nanos();
